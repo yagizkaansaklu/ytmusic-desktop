@@ -44,7 +44,8 @@ impl AppLanguage {
     }
 
     pub fn from_code(raw: &str) -> Option<Self> {
-        let lower = raw.trim().to_ascii_lowercase();
+        let base = raw.trim().split(['.', '@']).next().unwrap_or("");
+        let lower = base.to_ascii_lowercase();
         if lower.is_empty() {
             return None;
         }
@@ -82,7 +83,25 @@ pub fn detect_language() -> AppLanguage {
             return AppLanguage::Turkish;
         }
     }
+    #[cfg(unix)]
+    {
+        if let Some(lang) = read_unix_locale_language() {
+            return lang;
+        }
+    }
     AppLanguage::English
+}
+
+#[cfg(unix)]
+fn read_unix_locale_language() -> Option<AppLanguage> {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key)
+            && let Some(lang) = AppLanguage::from_code(&val)
+        {
+            return Some(lang);
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -149,12 +168,24 @@ mod tests {
         );
         assert_eq!(AppLanguage::from_code("tr"), Some(AppLanguage::Turkish));
         assert_eq!(AppLanguage::from_code("tr-TR"), Some(AppLanguage::Turkish));
+        assert_eq!(
+            AppLanguage::from_code("tr_TR.UTF-8"),
+            Some(AppLanguage::Turkish)
+        );
+        assert_eq!(
+            AppLanguage::from_code("tr_TR@euro"),
+            Some(AppLanguage::Turkish)
+        );
 
         assert_eq!(
             AppLanguage::from_code("english"),
             Some(AppLanguage::English)
         );
         assert_eq!(AppLanguage::from_code("en-US"), Some(AppLanguage::English));
+        assert_eq!(
+            AppLanguage::from_code("en_US.utf8"),
+            Some(AppLanguage::English)
+        );
         assert_eq!(AppLanguage::from_code(""), None);
         assert_eq!(AppLanguage::from_code("fr"), None);
     }

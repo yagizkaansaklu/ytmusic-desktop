@@ -1,7 +1,9 @@
 ; Inno Setup 6 Script for YouTube Music
 
 #define MyAppName "YouTube Music"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+#define MyAppVersion "0.2.0"
+#endif
 #define MyAppPublisher "YouTube Music"
 #define MyAppExeName "ytmusic-desktop.exe"
 #define MyAppMutex "Local\YTMusicDesktop.SingleInstance.v1"

@@ -6,6 +6,7 @@
 use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::OnceLock;
+use std::time::Duration;
 use tao::event_loop::EventLoopProxy;
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT,
@@ -17,19 +18,21 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HDC};
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CallWindowProcW, FindWindowW, GWLP_WNDPROC, GetClientRect, GetPropW,
-    GetWindowThreadProcessId, IsIconic, PostMessageW, RegisterWindowMessageW, RemovePropW,
-    SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND,
-    WM_NCDESTROY, WNDPROC,
+    AllowSetForegroundWindow, FindWindowW, GetClientRect, GetWindowThreadProcessId, IsIconic,
+    PostMessageW, RegisterWindowMessageW, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow,
+    WM_ERASEBKGND, WM_NCDESTROY,
 };
 use windows::core::PCWSTR;
 
 pub const WINDOW_CLASS_NAME: &str = "YTMusicDesktopWindow";
 const SINGLE_INSTANCE_MUTEX: &str = "Local\\YTMusicDesktop.SingleInstance.v1";
 const ACTIVATE_MESSAGE_NAME: &str = "YTMusicDesktop.Activate.v1";
-const SUBCLASS_PROP_NAME: &str = "YTMusicDesktop.SubclassState";
+const WINDOW_SUBCLASS_ID: usize = 1;
+const ACTIVATE_RETRY_ATTEMPTS: usize = 10;
+const ACTIVATE_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 static ACTIVATE_MSG_ID: OnceLock<u32> = OnceLock::new();
 
@@ -80,10 +83,22 @@ impl Drop for SingleInstanceGuard {
 
 fn signal_existing_instance() {
     let class_wide = to_wide(WINDOW_CLASS_NAME);
-    let Ok(existing_hwnd) = (unsafe { FindWindowW(PCWSTR(class_wide.as_ptr()), PCWSTR::null()) })
-    else {
-        return;
-    };
+    let mut existing_hwnd = HWND(std::ptr::null_mut());
+
+    // The primary process may still be initializing its window right after
+    // acquiring the mutex (e.g. fast double-click launch).
+    for attempt in 0..ACTIVATE_RETRY_ATTEMPTS {
+        if let Ok(found) = unsafe { FindWindowW(PCWSTR(class_wide.as_ptr()), PCWSTR::null()) }
+            && !found.0.is_null()
+        {
+            existing_hwnd = found;
+            break;
+        }
+        if attempt + 1 < ACTIVATE_RETRY_ATTEMPTS {
+            std::thread::sleep(ACTIVATE_RETRY_DELAY);
+        }
+    }
+
     if existing_hwnd.0.is_null() {
         return;
     }
@@ -167,15 +182,15 @@ pub fn bring_to_foreground(raw_hwnd: isize) {
 }
 
 struct SubclassState<T: 'static> {
-    orig_wndproc: WNDPROC,
     bg_brush: HBRUSH,
     activate_msg: u32,
     proxy: EventLoopProxy<T>,
     on_activate: fn() -> T,
 }
 
-/// Installs a minimal `GWLP_WNDPROC` hook (without touching `WM_NCCALCSIZE`,
-/// which `tao` already manages cleanly for taskbar-safe maximize and shadows):
+/// Installs a zero-allocation `SetWindowSubclass` hook (without touching
+/// `WM_NCCALCSIZE`, which `tao` already manages for taskbar-safe maximize and
+/// shadows):
 /// - Paints `#030303` on `WM_ERASEBKGND` so fast resizes never flash white.
 /// - Forwards single-instance activation messages into the `tao` event loop.
 pub fn install_window_hook<T: 'static>(
@@ -185,52 +200,45 @@ pub fn install_window_hook<T: 'static>(
 ) {
     let hwnd = HWND(raw_hwnd as *mut c_void);
     let activate_msg = activate_message_id();
-    let prop_wide = to_wide(SUBCLASS_PROP_NAME);
 
     unsafe {
         let bg_brush = CreateSolidBrush(COLORREF(0x0003_0303));
-        let prev = SetWindowLongPtrW(
-            hwnd,
-            GWLP_WNDPROC,
-            window_hook_proc::<T> as *const () as isize,
-        );
-        let orig_wndproc: WNDPROC = if prev != 0 {
-            std::mem::transmute::<isize, WNDPROC>(prev)
-        } else {
-            None
-        };
-
         let state = Box::new(SubclassState {
-            orig_wndproc,
             bg_brush,
             activate_msg,
             proxy,
             on_activate,
         });
         let raw_ptr = Box::into_raw(state);
-        let _ = SetPropW(
+
+        if !SetWindowSubclass(
             hwnd,
-            PCWSTR(prop_wide.as_ptr()),
-            Some(HANDLE(raw_ptr.cast::<c_void>())),
-        );
+            Some(window_subclass_proc::<T>),
+            WINDOW_SUBCLASS_ID,
+            raw_ptr as usize,
+        )
+        .as_bool()
+        {
+            let boxed = Box::from_raw(raw_ptr);
+            let _ = DeleteObject(boxed.bg_brush.into());
+        }
     }
 }
 
-unsafe extern "system" fn window_hook_proc<T: 'static>(
+unsafe extern "system" fn window_subclass_proc<T: 'static>(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
+    uid_subclass: usize,
+    ref_data: usize,
 ) -> LRESULT {
-    let prop_wide = to_wide(SUBCLASS_PROP_NAME);
-    let prop = unsafe { GetPropW(hwnd, PCWSTR(prop_wide.as_ptr())) };
-    if prop.0.is_null() {
-        return LRESULT(0);
+    if ref_data == 0 {
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
 
-    let state_ptr = prop.0.cast::<SubclassState<T>>();
+    let state_ptr = ref_data as *mut SubclassState<T>;
     let state = unsafe { &*state_ptr };
-    let orig = state.orig_wndproc;
 
     if msg == WM_ERASEBKGND {
         let mut rect = RECT::default();
@@ -246,15 +254,12 @@ unsafe extern "system" fn window_hook_proc<T: 'static>(
         return LRESULT(0);
     } else if msg == WM_NCDESTROY {
         unsafe {
-            let _ = RemovePropW(hwnd, PCWSTR(prop_wide.as_ptr()));
-            if let Some(orig_fn) = orig {
-                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig_fn as *const () as isize);
-            }
+            let _ = RemoveWindowSubclass(hwnd, Some(window_subclass_proc::<T>), uid_subclass);
             let boxed = Box::from_raw(state_ptr);
             let _ = DeleteObject(boxed.bg_brush.into());
-            return CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
     }
 
-    unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }

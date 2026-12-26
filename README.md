@@ -2,7 +2,7 @@
 
 Rust ve Windows yerel **WebView2** motoru (`tao` + `wry` + `tray-icon` + `windows`) ile geliştirilmiş hafif, çerçevesiz ve hızlı **YouTube Music** masaüstü uygulaması.
 
-**Web Sitesi:** [yagizkaansaklu.github.io/ytmusic-desktop](https://yagizkaansaklu.github.io/ytmusic-desktop/) · **İndir:** [Releases (v0.1.0)](https://github.com/yagizkaansaklu/ytmusic-desktop/releases/latest)
+**Web Sitesi:** [yagizkaansaklu.github.io/ytmusic-desktop](https://yagizkaansaklu.github.io/ytmusic-desktop/) · **İndir:** [Releases (v0.2.0)](https://github.com/yagizkaansaklu/ytmusic-desktop/releases/latest)
 
 Electron kullanmadan düşük RAM tüketimi, hızlı açılış ve Windows 11 ile tam uyumlu modern, çerçevesiz bir görünüm sunmak için tasarlanmıştır.
 
@@ -10,7 +10,7 @@ Electron kullanmadan düşük RAM tüketimi, hızlı açılış ve Windows 11 il
 
 ## İndirme (Kurulum)
 
-En güncel Windows kurulum dosyasını (**`YouTube-Music-Setup-0.1.0.exe`**) [Releases](https://github.com/yagizkaansaklu/ytmusic-desktop/releases/latest) sayfasından indirip doğrudan kurabilirsiniz.
+En güncel Windows kurulum dosyasını (**`YouTube-Music-Setup-0.2.0.exe`**) [Releases](https://github.com/yagizkaansaklu/ytmusic-desktop/releases/latest) sayfasından indirip doğrudan kurabilirsiniz. macOS ve Linux paketleri de sürüm etiketleriyle (`v*`) otomatik üretilir.
 
 - Kurulum sihirbazı **Türkçe** ve **İngilizce** destekler; sistem tepsisi menüsü, düğme ipuçları ve Discord butonu seçilen kurulum diline göre otomatik ayarlanır.
 - Windows 11'de WebView2 yerleşik olarak gelir (ek kurulum gerekmez).
@@ -39,7 +39,13 @@ En güncel Windows kurulum dosyasını (**`YouTube-Music-Setup-0.1.0.exe`**) [Re
 
 ## Kaynak Koddan Derleme
 
-Proje Windows üzerinde `stable-x86_64-pc-windows-gnu` toolchain'i ile MSVC Build Tools gerekmeden derlenecek şekilde yapılandırılmıştır ([`rust-toolchain.toml`](rust-toolchain.toml), [`.cargo/config.toml`](.cargo/config.toml)). `build.rs`, `WebView2Loader.dll` dosyasını otomatik olarak derlenen `.exe` yanına kopyalar.
+Proje standart `stable` Rust toolchain'i ile Windows (MSVC veya GNU), macOS ve Linux üzerinde derlenecek şekilde yapılandırılmıştır ([`rust-toolchain.toml`](rust-toolchain.toml)). Windows'ta `build.rs`, `WebView2Loader.dll` dosyasını otomatik olarak derlenen `.exe` yanına kopyalar.
+
+Linux'ta derlemeden önce WebKitGTK ve sistem tepsisi geliştirme paketlerini kurun:
+
+```bash
+sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev pkg-config
+```
 
 ```powershell
 # Geliştirme modunda çalıştır
@@ -62,7 +68,7 @@ cargo test
 .\scripts\build-setup.ps1
 ```
 
-Çıktı dosyası: `dist\YouTube-Music-Setup-0.1.0.exe`
+Çıktı dosyası: `dist\YouTube-Music-Setup-0.2.0.exe`
 
 ---
 

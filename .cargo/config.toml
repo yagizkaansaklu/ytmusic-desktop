@@ -1,8 +1,0 @@
-[target.x86_64-pc-windows-gnu]
-linker = "C:\\Users\\Kaan\\.rustup\\toolchains\\stable-x86_64-pc-windows-gnu\\lib\\rustlib\\x86_64-pc-windows-gnu\\bin\\rust-lld.exe"
-rustflags = [
-    "-C",
-    "linker-flavor=ld.lld",
-    "-C",
-    "dlltool=C:\\Users\\Kaan\\AppData\\Local\\Android\\Sdk\\ndk\\28.2.13676358\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\llvm-dlltool.exe",
-]

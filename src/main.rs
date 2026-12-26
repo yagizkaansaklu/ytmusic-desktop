@@ -8,6 +8,8 @@ mod ipc;
 mod nav;
 mod state;
 mod tray;
+#[cfg(unix)]
+mod unix_instance;
 #[cfg(windows)]
 mod win32;
 
@@ -21,23 +23,38 @@ use tray_icon::TrayIconEvent;
 use tray_icon::menu::MenuEvent;
 use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
+#[cfg(target_os = "macos")]
+use tao::platform::macos::WindowBuilderExtMacOS;
+#[cfg(target_os = "linux")]
+use tao::platform::unix::{WindowBuilderExtUnix, WindowExtUnix};
 #[cfg(windows)]
 use tao::platform::windows::{
     EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows,
 };
+#[cfg(target_os = "linux")]
+use wry::WebViewBuilderExtUnix;
 #[cfg(windows)]
 use wry::WebViewBuilderExtWindows;
 
 use crate::discord_rpc::DiscordRpcHandle;
 use crate::i18n::{UiStrings, detect_language};
-use crate::ipc::{IpcCommand, SplashIpcCommand, parse_ipc_command, parse_splash_ipc_command};
+use crate::ipc::{
+    IpcCommand, SplashIpcCommand, parse_ipc_command_for_origin, parse_splash_ipc_command,
+};
 use crate::nav::{
     YTMUSIC_HOME_URL, is_auth_popup_url, should_allow_in_app, should_open_externally,
 };
 use crate::state::{AppState, MIN_LOGICAL_HEIGHT, MIN_LOGICAL_WIDTH, MonitorRect};
 use crate::tray::{AppTray, TrayAction};
 
+#[cfg(target_os = "windows")]
 const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+    AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+#[cfg(target_os = "macos")]
+const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
+    AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+#[cfg(target_os = "linux")]
+const CHROME_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
 const INJECT_CHROME_JS: &str = include_str!("inject.js");
@@ -89,6 +106,12 @@ fn main() {
         Some(guard) => guard,
         None => return,
     };
+    #[cfg(unix)]
+    let mut single_instance =
+        match unix_instance::SingleInstanceGuard::acquire_or_activate_existing() {
+            Some(guard) => guard,
+            None => return,
+        };
 
     let mut event_loop_builder = EventLoopBuilder::<UserEvent>::with_user_event();
     #[cfg(windows)]
@@ -96,17 +119,27 @@ fn main() {
     let event_loop = event_loop_builder.build();
     let proxy = event_loop.create_proxy();
 
+    #[cfg(unix)]
+    single_instance
+        .start_activation_listener(proxy.clone(), || UserEvent::ActivateFromSecondInstance);
+
     let mut app_state = AppState::load();
+    let primary_bounds = event_loop
+        .primary_monitor()
+        .map(|m| (m.position(), m.size()));
     let monitors: Vec<MonitorRect> = event_loop
         .available_monitors()
         .map(|m| {
             let pos = m.position();
             let size = m.size();
+            let is_primary = primary_bounds.is_some_and(|(p, s)| p == pos && s == size);
             MonitorRect {
                 x: pos.x,
                 y: pos.y,
                 width: size.width,
                 height: size.height,
+                scale_factor: m.scale_factor(),
+                is_primary,
             }
         })
         .collect();
@@ -126,7 +159,7 @@ fn main() {
     // 2. Build the main YouTube Music window hidden until the splash finishes.
     let mut window_builder = WindowBuilder::new()
         .with_title("YouTube Music")
-        .with_decorations(false)
+        .with_decorations(cfg!(target_os = "macos"))
         .with_resizable(true)
         .with_minimizable(true)
         .with_maximizable(true)
@@ -148,6 +181,14 @@ fn main() {
             .with_taskbar_icon(icon::create_taskbar_icon());
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        window_builder = window_builder
+            .with_titlebar_transparent(true)
+            .with_fullsize_content_view(true)
+            .with_title_hidden(true);
+    }
+
     let window = window_builder
         .build(&event_loop)
         .expect("failed to create main window");
@@ -166,7 +207,7 @@ fn main() {
     let load_proxy = proxy.clone();
     let new_win_proxy = proxy.clone();
 
-    let mut webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
+    let webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(YTMUSIC_HOME_URL)
         .with_user_agent(CHROME_USER_AGENT)
         .with_background_color((3, 3, 3, 255))
@@ -175,7 +216,8 @@ fn main() {
         .with_hotkeys_zoom(true)
         .with_initialization_script(INJECT_CHROME_JS)
         .with_ipc_handler(move |req| {
-            if let Some(cmd) = parse_ipc_command(req.body()) {
+            let origin = req.uri().to_string();
+            if let Some(cmd) = parse_ipc_command_for_origin(&origin, req.body()) {
                 let _ = ipc_proxy.send_event(UserEvent::Ipc(cmd));
             }
         })
@@ -204,20 +246,24 @@ fn main() {
         .with_document_title_changed_handler(move |title| {
             let _ = title_proxy.send_event(UserEvent::TitleChanged(title));
         })
-        .with_on_page_load_handler(move |event, _url| {
-            if matches!(event, PageLoadEvent::Finished) {
+        .with_on_page_load_handler(move |event, url| {
+            if matches!(event, PageLoadEvent::Finished) && !url.eq_ignore_ascii_case("about:blank")
+            {
                 let _ = load_proxy.send_event(UserEvent::PageLoaded);
             }
         });
 
     #[cfg(windows)]
-    {
-        webview_builder = webview_builder.with_theme(wry::Theme::Dark);
-    }
+    let webview_builder = webview_builder.with_theme(wry::Theme::Dark);
 
+    #[cfg(target_os = "linux")]
+    let webview = webview_builder
+        .build_gtk(window.default_vbox().expect("missing GTK vbox"))
+        .expect("failed to create WebKitGTK instance");
+    #[cfg(not(target_os = "linux"))]
     let webview = webview_builder
         .build(&window)
-        .expect("failed to create WebView2 instance");
+        .expect("failed to create WebView instance");
 
     let ui_strings = detect_language().strings();
 
@@ -266,7 +312,12 @@ fn main() {
                         window.set_minimized(true);
                     }
                     IpcCommand::Close => {
-                        handle_close_request(&window, &mut app_state, control_flow);
+                        handle_close_request(
+                            &window,
+                            &mut app_state,
+                            app_tray.is_some(),
+                            control_flow,
+                        );
                     }
                     IpcCommand::ToggleMaximize => {
                         let next = !window.is_maximized();
@@ -344,6 +395,7 @@ fn main() {
                         handle_tray_action(
                             action,
                             &window,
+                            &webview,
                             &mut app_state,
                             &discord_rpc,
                             control_flow,
@@ -368,6 +420,7 @@ fn main() {
                         handle_tray_action(
                             action,
                             &window,
+                            &webview,
                             &mut app_state,
                             &discord_rpc,
                             control_flow,
@@ -375,16 +428,17 @@ fn main() {
                     }
                 }
                 UserEvent::TitleChanged(title) => {
-                    let trimmed = title.trim();
-                    if trimmed.is_empty() {
-                        window.set_title("YouTube Music");
-                    } else {
-                        window.set_title(trimmed);
-                    }
+                    window.set_title(&sanitize_window_title(&title));
                 }
                 UserEvent::PageLoaded => {
                     main_page_loaded = true;
-                    sync_js_window_state(&window, &webview, is_focused, ui_strings);
+                    sync_js_window_state(
+                        &window,
+                        &webview,
+                        is_focused,
+                        app_state.discord_rpc,
+                        ui_strings,
+                    );
                     if let Some(handle) = splash.as_mut()
                         && handle.anim_ready
                     {
@@ -420,7 +474,12 @@ fn main() {
                 if window_id == main_window_id {
                     match event {
                         WindowEvent::CloseRequested => {
-                            handle_close_request(&window, &mut app_state, control_flow);
+                            handle_close_request(
+                                &window,
+                                &mut app_state,
+                                app_tray.is_some(),
+                                control_flow,
+                            );
                         }
                         WindowEvent::Resized(size) => {
                             if !main_revealed {
@@ -456,6 +515,24 @@ fn main() {
                 } else if matches!(event, WindowEvent::CloseRequested) {
                     // User closed the splash window directly (e.g. Alt+F4).
                     *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::Reopen {
+                has_visible_windows: false,
+                ..
+            } => {
+                if !main_revealed {
+                    reveal_main_window(
+                        &window,
+                        &webview,
+                        &app_state,
+                        ui_strings,
+                        &mut splash,
+                        &mut main_revealed,
+                        &mut last_maximized,
+                    );
+                } else {
+                    show_and_focus_window(&window);
                 }
             }
             Event::LoopDestroyed => {
@@ -508,6 +585,10 @@ fn build_splash_screen(
             .with_undecorated_shadow(true)
             .with_skip_taskbar(true);
     }
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.with_skip_taskbar(true);
+    }
 
     let splash_window = builder.build(event_loop).ok()?;
 
@@ -517,7 +598,7 @@ fn build_splash_screen(
     }
 
     let splash_proxy = proxy.clone();
-    let mut wv_builder = WebViewBuilder::new_with_web_context(web_context)
+    let wv_builder = WebViewBuilder::new_with_web_context(web_context)
         .with_html(SPLASH_HTML)
         .with_background_color((3, 3, 3, 255))
         .with_ipc_handler(move |req| {
@@ -527,10 +608,11 @@ fn build_splash_screen(
         });
 
     #[cfg(windows)]
-    {
-        wv_builder = wv_builder.with_theme(wry::Theme::Dark);
-    }
+    let wv_builder = wv_builder.with_theme(wry::Theme::Dark);
 
+    #[cfg(target_os = "linux")]
+    let splash_webview = wv_builder.build_gtk(splash_window.default_vbox()?).ok()?;
+    #[cfg(not(target_os = "linux"))]
     let splash_webview = wv_builder.build(&splash_window).ok()?;
     splash_window.set_visible(true);
     splash_window.set_focus();
@@ -578,7 +660,7 @@ fn reveal_main_window(
     window.set_focus();
     #[cfg(windows)]
     win32::bring_to_foreground(window.hwnd());
-    sync_js_window_state(window, webview, true, ui_strings);
+    sync_js_window_state(window, webview, true, app_state.discord_rpc, ui_strings);
 
     // Hide and drop the splash window after the main window is visible so there
     // is zero desktop flash and clean foreground focus handoff.
@@ -591,6 +673,7 @@ fn reveal_main_window(
 fn handle_tray_action(
     action: TrayAction,
     window: &Window,
+    webview: &WebView,
     app_state: &mut AppState,
     discord_rpc: &DiscordRpcHandle,
     control_flow: &mut ControlFlow,
@@ -612,6 +695,7 @@ fn handle_tray_action(
             app_state.discord_rpc = enabled;
             app_state.save();
             discord_rpc.set_enabled(enabled);
+            sync_js_rpc_enabled(webview, enabled);
         }
         TrayAction::Quit => {
             capture_and_save_state(window, app_state);
@@ -620,9 +704,14 @@ fn handle_tray_action(
     }
 }
 
-fn handle_close_request(window: &Window, app_state: &mut AppState, control_flow: &mut ControlFlow) {
+fn handle_close_request(
+    window: &Window,
+    app_state: &mut AppState,
+    tray_available: bool,
+    control_flow: &mut ControlFlow,
+) {
     capture_and_save_state(window, app_state);
-    if app_state.close_to_tray {
+    if app_state.close_to_tray && tray_available {
         window.set_visible(false);
     } else {
         *control_flow = ControlFlow::Exit;
@@ -634,13 +723,16 @@ fn capture_and_save_state(window: &Window, app_state: &mut AppState) {
     let minimized = window.is_minimized();
     app_state.maximized = maximized;
 
-    if !maximized && !minimized {
+    if window.is_visible() && !maximized && !minimized {
         let size = window.inner_size();
         if size.width > 0 && size.height > 0 {
             app_state.width = size.width;
             app_state.height = size.height;
         }
-        if let Ok(pos) = window.outer_position() {
+        if let Ok(pos) = window.outer_position()
+            && pos.x > -16000
+            && pos.y > -16000
+        {
             app_state.x = Some(pos.x);
             app_state.y = Some(pos.y);
         }
@@ -658,10 +750,37 @@ fn show_and_focus_window(window: &Window) {
     win32::bring_to_foreground(window.hwnd());
 }
 
-fn sync_js_window_state(window: &Window, webview: &WebView, focused: bool, ui_strings: UiStrings) {
+fn sync_js_window_state(
+    window: &Window,
+    webview: &WebView,
+    focused: bool,
+    rpc_enabled: bool,
+    ui_strings: UiStrings,
+) {
+    sync_js_platform(webview);
     sync_js_maximized(webview, window.is_maximized());
     sync_js_focused(webview, focused);
+    sync_js_rpc_enabled(webview, rpc_enabled);
     sync_js_locale(webview, ui_strings);
+}
+
+fn sync_js_rpc_enabled(webview: &WebView, enabled: bool) {
+    let _ = webview.evaluate_script(&format!("window.__ytmSetRpcEnabled?.({enabled});"));
+}
+
+fn current_platform_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "windows"
+    }
+}
+
+fn sync_js_platform(webview: &WebView) {
+    let platform = current_platform_name();
+    let _ = webview.evaluate_script(&format!("window.__ytmSetPlatform?.(\"{platform}\");"));
 }
 
 fn sync_js_locale(webview: &WebView, ui_strings: UiStrings) {
@@ -680,9 +799,34 @@ fn sync_js_focused(webview: &WebView, focused: bool) {
     let _ = webview.evaluate_script(&format!("window.__ytmSetFocused?.({focused});"));
 }
 
+fn sanitize_window_title(raw: &str) -> String {
+    const MAX_TITLE_CHARS: usize = 128;
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "YouTube Music".to_string();
+    }
+    if trimmed.chars().count() <= MAX_TITLE_CHARS {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(MAX_TITLE_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{INJECT_CHROME_JS, SPLASH_HTML};
+    use super::{INJECT_CHROME_JS, SPLASH_HTML, sanitize_window_title};
+
+    #[test]
+    fn sanitizes_window_title_controls_and_length() {
+        assert_eq!(sanitize_window_title("   \n\t  "), "YouTube Music");
+        assert_eq!(sanitize_window_title("Song\u{0000}\r\nTitle"), "SongTitle");
+        let long = "a".repeat(200);
+        let sanitized = sanitize_window_title(&long);
+        assert_eq!(sanitized.chars().count(), 128);
+        assert!(sanitized.ends_with('…'));
+    }
 
     #[test]
     fn inject_script_avoids_trusted_types_html_sinks() {

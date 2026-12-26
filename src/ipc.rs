@@ -82,6 +82,22 @@ pub fn parse_splash_ipc_command(raw: &str) -> Option<SplashIpcCommand> {
     }
 }
 
+/// Parses an IPC payload and enforces the sender origin policy:
+/// - `MediaState` is accepted only from `https://music.youtube.com`.
+/// - Window-chrome actions are accepted only from allowed in-app HTTPS origins.
+pub fn parse_ipc_command_for_origin(origin_url: &str, raw: &str) -> Option<IpcCommand> {
+    let cmd = parse_ipc_command(raw)?;
+    let allowed = match &cmd {
+        IpcCommand::MediaState(_) => crate::nav::is_ytmusic_origin(origin_url),
+        IpcCommand::Minimize
+        | IpcCommand::Close
+        | IpcCommand::ToggleMaximize
+        | IpcCommand::StartDrag
+        | IpcCommand::StartResize(_) => crate::nav::is_allowed_ipc_origin(origin_url),
+    };
+    allowed.then_some(cmd)
+}
+
 /// Parses an IPC payload from `window.ipc.postMessage(...)`.
 ///
 /// Accepts either JSON (`{"type":"start_resize","dir":"NorthWest"}`) or the
@@ -259,6 +275,27 @@ mod tests {
         );
         assert_eq!(parse_ipc_command("start_resize:"), None);
         assert_eq!(parse_ipc_command("{bad json"), None);
+    }
+
+    #[test]
+    fn enforces_ipc_origin_policy() {
+        let media = r#"{"type":"media_state","playing":true,"title":"Track","artist":"Artist"}"#;
+        assert!(parse_ipc_command_for_origin("https://music.youtube.com/", media).is_some());
+        assert!(parse_ipc_command_for_origin("https://accounts.google.com/", media).is_none());
+        assert!(parse_ipc_command_for_origin("http://music.youtube.com/", media).is_none());
+
+        assert_eq!(
+            parse_ipc_command_for_origin("https://accounts.google.com/v3/signin", "close"),
+            Some(IpcCommand::Close)
+        );
+        assert_eq!(
+            parse_ipc_command_for_origin("https://evil.example/", "close"),
+            None
+        );
+        assert_eq!(
+            parse_ipc_command_for_origin("about:blank", "minimize"),
+            None
+        );
     }
 
     #[test]

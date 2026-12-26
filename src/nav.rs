@@ -54,6 +54,33 @@ const GOOGLE_ROOT_AUTH_PATH_PREFIXES: &[&str] = &[
     "/_/",
 ];
 
+/// Returns `true` when `raw_url` points to an `https://music.youtube.com` origin.
+pub fn is_ytmusic_origin(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("music.youtube.com"))
+}
+
+/// Returns `true` when `raw_url` belongs to an allowed in-app HTTPS origin
+/// permitted to send window-chrome IPC commands.
+pub fn is_allowed_ipc_origin(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    is_allowed_host(&lower) || is_google_root_auth_url(&lower, parsed.path())
+}
+
 /// Returns `true` when `raw_url` should stay inside the app WebView.
 pub fn should_allow_in_app(raw_url: &str) -> bool {
     let trimmed = raw_url.trim();
@@ -66,16 +93,15 @@ pub fn should_allow_in_app(raw_url: &str) -> bool {
     };
 
     match parsed.scheme() {
-        "blob" | "data" => true,
-        "https" | "http" => {
+        "blob" => trimmed
+            .strip_prefix("blob:")
+            .is_some_and(is_allowed_ipc_origin),
+        "https" => {
             let Some(host) = parsed.host_str() else {
                 return false;
             };
             let lower = host.to_ascii_lowercase();
-            if is_allowed_host(&lower) {
-                return true;
-            }
-            is_google_root_auth_url(&lower, parsed.path())
+            is_allowed_host(&lower) || is_google_root_auth_url(&lower, parsed.path())
         }
         _ => false,
     }
@@ -99,7 +125,7 @@ pub fn is_auth_popup_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return false;
     };
-    if !matches!(parsed.scheme(), "https" | "http") {
+    if parsed.scheme() != "https" {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -164,7 +190,7 @@ fn is_valid_google_tld(tld: &str) -> bool {
     }
     // Two-label regional TLD (e.g. `com.tr`, `co.uk`, `com.au`, `co.jp`, `com.br`)
     if let Some((first, second)) = tld.split_once('.') {
-        let valid_first = matches!(first, "com" | "co" | "org" | "net");
+        let valid_first = matches!(first, "com" | "co");
         let valid_second = second.len() == 2 && second.bytes().all(|b| b.is_ascii_lowercase());
         return valid_first && valid_second;
     }
@@ -228,6 +254,34 @@ mod tests {
         ));
         assert!(!should_allow_in_app("file:///C:/Windows/System32/cmd.exe"));
         assert!(!should_allow_in_app("javascript:alert(1)"));
+        assert!(!should_allow_in_app(
+            "data:text/html,<script>alert(1)</script>"
+        ));
+        assert!(!should_allow_in_app("http://music.youtube.com/"));
+        assert!(!should_allow_in_app("blob:https://evil.example/1234"));
+        assert!(!should_allow_in_app("blob:null/1234"));
+    }
+
+    #[test]
+    fn validates_ipc_origins() {
+        assert!(is_ytmusic_origin("https://music.youtube.com/"));
+        assert!(is_ytmusic_origin("https://music.youtube.com/watch?v=abc"));
+        assert!(!is_ytmusic_origin("http://music.youtube.com/"));
+        assert!(!is_ytmusic_origin("https://accounts.google.com/"));
+        assert!(!is_ytmusic_origin("https://music.youtube.com.evil.com/"));
+
+        assert!(is_allowed_ipc_origin("https://music.youtube.com/"));
+        assert!(is_allowed_ipc_origin(
+            "https://accounts.google.com.tr/accounts/SetSID"
+        ));
+        assert!(is_allowed_ipc_origin(
+            "https://www.google.com/accounts/CheckCookie"
+        ));
+        assert!(!is_allowed_ipc_origin("http://music.youtube.com/"));
+        assert!(!is_allowed_ipc_origin("https://www.google.com/search?q=x"));
+        assert!(!is_allowed_ipc_origin("https://evil.example/"));
+        assert!(!is_allowed_ipc_origin("about:blank"));
+        assert!(!is_allowed_ipc_origin("https://accounts.google.org.uk/"));
     }
 
     #[test]

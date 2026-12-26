@@ -1,8 +1,8 @@
 [package]
 name = "ytmusic-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Lightweight frameless native Windows app for YouTube Music"
+description = "Lightweight frameless desktop app for YouTube Music built with Rust and native WebViews"
 license = "MIT"
 
 [dependencies]
@@ -24,6 +24,7 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -9,6 +9,7 @@ pub fn create_window_icon() -> Option<tao::window::Icon> {
     tao::window::Icon::from_rgba(rgba, size, size).ok()
 }
 
+#[cfg(windows)]
 pub fn create_taskbar_icon() -> Option<tao::window::Icon> {
     let size = 128;
     let rgba = generate_icon_rgba(size);

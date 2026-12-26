@@ -173,5 +173,8 @@ fn needs_copy(src: &Path, dst: &Path) -> bool {
     let Ok(dst_meta) = fs::metadata(dst) else {
         return true;
     };
-    src_meta.len() != dst_meta.len()
+    if src_meta.len() != dst_meta.len() {
+        return true;
+    }
+    fs::read(src).ok() != fs::read(dst).ok()
 }
